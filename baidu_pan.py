@@ -667,7 +667,7 @@ def cmd_check(a):
         print(f"一样的 {len(r['same'])} 个" + ("（只比了名字和大小，没比内容）" if a.fast else "（内容核对过）"))
         some("!! 网盘上没有：", r["missing"], path)
         some("!! 大小或内容不一样：", r["different"], path)
-        some("网盘上多出来的：", r["extra"], path)
+        some("网盘上多出来的（不算出错）：", r["extra"], path)
         some("没比（跳过）：", r["left_out"])
     if not ok:
         hint = posixpath.join(path, os.path.basename(os.path.abspath(a.local)))
@@ -825,7 +825,7 @@ def cmd_note(a):
 def print_rows(rows):
     for r in rows:
         n = r["网盘大小"] if r["网盘文件数"] not in ("", "0") else r["本地大小"]
-        print(f"[{r['状态']}] {size(int(n or 0)):>9}  {r['网盘位置']}")
+        print(f"[{r['状态']}] {size(int(n)) if n not in ('', '0') else '大小没记':>9}  {r['网盘位置']}")
         about = "：".join(x for x in (r["用途"], r["说明"]) if x)
         if about:
             print("      " + about)
@@ -880,7 +880,7 @@ def cmd_files(a):
         return show(out)
     if not a.out:
         for x in out:
-            print(f"{x['大小']:>9}  {x['日期']}  {x['种类']}  [{x['状态']}]  {x['网盘位置']}" + (f"  （{x['用途']}）" if x["用途"] else ""))
+            print(f"{x['大小']:>9}  {x['日期']}  {x['种类']}  [{x['状态']}]  {x['网盘位置']}" + (f"  （{about}）" if (about := "：".join(y for y in (x["用途"], x["说明"]) if y)) else ""))
     print(f"共 {len(out)} 个，{size(sum(x['字节'] for x in out))}" + (f"，写进了 {a.out}" if a.out else ""))
 
 
