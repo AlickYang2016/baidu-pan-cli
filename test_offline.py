@@ -48,8 +48,11 @@ class Fake(http.server.BaseHTTPRequestHandler):
             if fault("list"): self.out('{"errno": 31034}')
             else: self.out(json.dumps({"errno": 0, "list": got[s:s + 1000]}))
         elif q.get("method") == "uinfo": self.out('{"errno": 0, "vip_type": 0}')
-        elif q.get("method") == "filemetas":
-            self.out(json.dumps({"errno": 0, "list": [{"dlink": f"{b.API}/dl?id={json.loads(q['fsids'])[0]}"}]}))
+        elif q.get("method") == "filemetas":     # like Baidu: no link for files in the sync space
+            i = json.loads(q["fsids"])[0]; sync = list(FILES)[i].startswith("/_pcs_")
+            self.out(json.dumps({"errno": 0, "list": [] if sync else [{"dlink": f"{b.API}/dl?id={i}"}]}))
+        elif q.get("method") == "download":
+            self.send_response(200); self.end_headers(); self.wfile.write(DATA[q["path"]][0])
         elif u.path == "/dl":
             data = DATA[list(FILES)[int(q["id"])]][0]
             if fault("dl"): data = data[:-1]
@@ -209,6 +212,12 @@ class T(unittest.TestCase):
         with open(os.path.join(to, "京都 片", "短.txt"), "wb") as f: f.write(b"mine!")
         self.assertIn("1 个没动", run("down", "/v/京都 片", to, "--go"))
         with open(os.path.join(to, "京都 片", "短.txt"), "rb") as f: self.assertEqual(f.read(), b"mine!")
+
+    def test_down_from_sync_space(self):
+        run("up", self.src, "/_pcs_.workspace", "--go"); to = os.path.join(self.d, "回来"); os.makedirs(to)
+        run("down", "/_pcs_.workspace/京都 片", to, "--go")
+        for n in ("短.txt", "子 文件夹/长.mp4"):
+            with open(os.path.join(self.src, n), "rb") as x, open(os.path.join(to, "京都 片", n), "rb") as y: self.assertEqual(x.read(), y.read())
 
     def test_down_throws_away_damaged_file(self):
         run("up", os.path.join(self.src, "短.txt"), "/v", "--go"); to = os.path.join(self.d, "回来"); os.makedirs(to)

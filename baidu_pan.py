@@ -199,7 +199,7 @@ def grab(signin=SIGNIN, auth=AUTH, done=DONE, extra=(), wait=300):
         raise PanError("5 分钟内没完成登录，窗口已关，重新运行 login 即可")
     finally:
         subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
-        for _ in range(10):
+        for _ in range(60):                  # a busy PC can take a while to let go of the files
             shutil.rmtree(prof, ignore_errors=True)
             if not os.path.exists(prof):
                 break
@@ -512,7 +512,11 @@ def fetch(f, target):
     part = target + ".part"
 
     def once():
-        url = meta["list"][0]["dlink"] + "&" + urllib.parse.urlencode({"access_token": load_login()["t"]})
+        token = {"access_token": load_login()["t"]}
+        if meta.get("list"):
+            url = meta["list"][0]["dlink"] + "&" + urllib.parse.urlencode(token)
+        else:                                # the sync space gets no link: ask for the file by its path
+            url = PCS + "/rest/2.0/pcs/file?" + urllib.parse.urlencode({"method": "download", "path": f["path"], **token})
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "pan.baidu.com"}), timeout=60) as r, open(part, "wb") as o:
                 shutil.copyfileobj(r, o, 4 * MB)
