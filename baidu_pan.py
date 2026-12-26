@@ -22,7 +22,7 @@ ls / find / list / files / check / up / down 可加 --json。没全部成功时�
 随时可在 https://passport.baidu.com/v6/appAuthority 解除授权（应用名 mcp_server）。
 """
 import argparse, csv, ctypes, hashlib, json, os, posixpath, shutil, stat, subprocess, sys, tempfile, time, uuid
-import urllib.error, urllib.parse, urllib.request
+import http.client, urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 
@@ -170,7 +170,7 @@ def grab(signin=SIGNIN, auth=AUTH, done=DONE, extra=(), wait=300):
     prof = tempfile.mkdtemp(prefix="baidu_pan_")
     local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     proc = subprocess.Popen([browser(), f"--user-data-dir={prof}", "--remote-debugging-port=0", "--no-first-run",
-                             "--no-default-browser-check", "--disable-extensions", "--disable-sync",
+                             "--no-default-browser-check", "--disable-extensions", "--disable-sync", "--disable-background-mode",
                              "--window-size=1100,800", *extra, signin],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     base, asked, end = None, False, time.time() + wait
@@ -198,14 +198,27 @@ def grab(signin=SIGNIN, auth=AUTH, done=DONE, extra=(), wait=300):
                     print("扫码成功。在新打开的页面上点「授权」。", flush=True)
         raise PanError("5 分钟内没完成登录，窗口已关，重新运行 login 即可")
     finally:
-        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
-        for _ in range(60):                  # a busy PC can take a while to let go of the files
-            shutil.rmtree(prof, ignore_errors=True)
+        if proc.poll() is None:
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                # The browser we started still holds files in this temporary profile.
+                proc.kill()
+                proc.wait(timeout=15)
+        # Browser workers can still hold profile files after the parent has
+        # exited. Back off while waiting rather than thrashing a busy disk.
+        deadline = time.monotonic() + 180
+        delay = 0.25
+        while True:
+            shutil.rmtree(long(prof), ignore_errors=True)
             if not os.path.exists(prof):
                 break
-            time.sleep(0.5)
-        else:
-            print(f"!! 临时浏览器资料夹没删干净，请手动删：{prof}")
+            if time.monotonic() >= deadline:
+                print(f"!! 临时浏览器资料夹没删干净，请手动删：{prof}")
+                break
+            time.sleep(delay)
+            delay = min(delay * 2, 3.0)
 
 
 # ---------- commands ----------
@@ -287,6 +300,8 @@ def manage(op, item, src, dst, name, go, text):
         raise PanError(f"找不到 {src}")
     if name in names(dst):
         raise PanError(f"{posixpath.join(dst, name)} 已经有同名的了，没有动")
+    if op != "copy":                         # a list that cannot follow has to stop us before the drive changes
+        row_moves(read_book(), src, posixpath.join(dst, name))
     if not go:
         print("预览（没有执行，加 --go 才动）：" + text)
         return
@@ -295,7 +310,10 @@ def manage(op, item, src, dst, name, go, text):
     for _ in range(5):
         if name in names(dst) and (op == "copy" or posixpath.basename(src) not in names(posixpath.dirname(src))):
             if op != "copy":
-                move_rows(src, posixpath.join(dst, name))
+                try:
+                    move_rows(src, posixpath.join(dst, name))
+                except PanError as e:
+                    raise PanError(f"网盘上已经做好了（{text}），但清单没跟着改：{e}") from None
             print("做好了：" + text)
             return
         time.sleep(1)
@@ -509,7 +527,8 @@ def send(local, path, mb):
 
 def fetch(f, target):
     meta = steady(call, "/rest/2.0/xpan/multimedia", {"method": "filemetas", "dlink": 1, "fsids": json.dumps([f["fs_id"]])})
-    part = target + ".part"
+    # a name of its own: "x.part" may be somebody's file, here or in the same download
+    part = None
 
     def once():
         token = {"access_token": load_login()["t"]}
@@ -520,7 +539,7 @@ def fetch(f, target):
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "pan.baidu.com"}), timeout=60) as r, open(part, "wb") as o:
                 shutil.copyfileobj(r, o, 4 * MB)
-        except urllib.error.URLError as e:
+        except (urllib.error.URLError, http.client.HTTPException) as e:
             raise Busy(f"下载断了（{getattr(e, 'code', type(e).__name__)}）") from None
         except (OSError, EOFError) as e:
             raise PanError(f"写不进去或断了（{type(e).__name__}）") from None
@@ -528,6 +547,8 @@ def fetch(f, target):
             raise Busy("没下完整")
     os.makedirs(os.path.dirname(target), exist_ok=True)
     try:
+        fd, part = tempfile.mkstemp(prefix=".baidu_pan_", suffix=".part", dir=os.path.dirname(target))
+        os.close(fd)
         steady(once)
         if not same(digests(part), f.get("md5")):
             raise PanError("下载下来核对不上，没有留下")
@@ -535,7 +556,7 @@ def fetch(f, target):
             raise PanError("本地已有同名文件，没有动")
         os.rename(part, target)
     finally:
-        if os.path.exists(part):
+        if part and os.path.exists(part):
             os.remove(part)
 
 
@@ -589,6 +610,9 @@ def cmd_up(a):
     path = posixpath.join(norm(a.dst), os.path.basename(src))
     if not os.path.basename(src):
         raise PanError("不能传整个盘，选一个文件夹")
+    if a.go:                                 # find out now, not after everything has been sent
+        listable(path)
+        read_book()
     # sizes first; contents of what is already there are checked below, only with --go
     r, mine, theirs = compare(src, path, fast=not a.go, say=(lambda *_: None) if a.json else lambda t: print(t, flush=True))
     total = sum(mine[x] for x in r["missing"])
@@ -625,6 +649,16 @@ def cmd_up(a):
         print(f"全部在网盘上了，{len(mine)} 个文件都核对过。")
 
 
+DEVICES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", *(d + n for d in ("COM", "LPT") for n in "123456789¹²³")}
+NOT_IN_NAMES = set('<>:"/\\|?*') | {chr(i) for i in range(32)}
+
+
+def fits(name):
+    """Can Windows hold this file or folder name? "nul" and "nul.txt" mean a device there, not a file."""
+    return bool(name) and not (set(name) & NOT_IN_NAMES or name != name.rstrip(". ") or name.split(".")[0].rstrip(" ").upper() in DEVICES
+                or len(name.encode("utf-16-le", "surrogatepass")) > 255 * 2)
+
+
 def cmd_down(a):
     item = cloud_item(a.src)
     if not item or item["path"] == "/":
@@ -634,8 +668,9 @@ def cmd_down(a):
     top = os.path.join(os.path.abspath(a.dst), posixpath.basename(item["path"]))
     theirs, jobs, there, odd = cloud_files(item), [], [], []
     for rel, f in sorted(theirs.items()):
-        if any(set(p) & set('<>:"\\|?*') or p != p.rstrip(". ") for p in f["path"].split("/")):
-            odd.append(rel or f["path"])         # Windows cannot hold this name
+        # only the names made here count, not those of the cloud folders above
+        if not all(fits(p) for p in [posixpath.basename(item["path"]), *(rel.split("/") if rel else [])]):
+            odd.append(rel or f["path"])
             continue
         t = long(os.path.join(top, *rel.split("/")) if rel else top)
         if os.path.exists(t):
@@ -700,14 +735,40 @@ def book_path():
     return p
 
 
+def path_fault(paths):
+    """What is wrong with these values for the first column, or "". It is the key, so it is never cleaned up silently."""
+    seen = set()
+    for p in paths:
+        why = ("是空的" if not p.strip() else "里有换行、制表符这类控制符" if set(p) & set("\t\r\n\0") else
+               "要以 / 开头" if not p.startswith("/") else "重复了" if p in seen else "")
+        if why:
+            return f"网盘位置{why}：{p!r}"
+        seen.add(p)
+    return ""
+
+
+def listable(path):
+    fault = path_fault([path])
+    if fault:
+        raise PanError(f"没法记进清单，{fault}")
+
+
 def read_book():
     p = book_path()
     if not os.path.exists(p):
         return {}
-    with open(p, encoding="utf-8-sig", newline="") as f:
-        rows = list(csv.reader(f, delimiter="\t", quoting=csv.QUOTE_NONE))
+    try:
+        with open(p, encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.reader(f, delimiter="\t", quoting=csv.QUOTE_NONE))
+    except OSError as e:
+        raise PanError(f"读不了清单（{type(e).__name__}）：{p}") from None
+    except (UnicodeError, csv.Error):        # saved by another program in another encoding
+        raise PanError(f"清单格式不对（不是 UTF-8 的制表符表格），先修好：{p}") from None
     if not rows or rows[0] != COLS or any(len(r) != len(COLS) for r in rows if r):
         raise PanError(f"清单格式不对（可能有合并冲突或少了一列），先修好：{p}")
+    fault = path_fault(r[0] for r in rows[1:] if r)
+    if fault:                                # going on would drop a row at the next save
+        raise PanError(f"清单格式不对（{fault}），先修好：{p}")
     return {r[0]: dict(zip(COLS, r)) for r in rows[1:] if r}
 
 
@@ -735,12 +796,32 @@ class Book:
     def __exit__(self, kind, *_):
         try:
             if kind is None:
-                with open(self.p + ".tmp", "w", encoding="utf-8-sig", newline="") as f:
-                    for r in [COLS] + [[r[c] for c in COLS] for _, r in sorted(self.rows.items())]:
-                        f.write("\t".join(" ".join(str(x).split()) if i else str(x) for i, x in enumerate(r)) + "\n")
-                os.replace(self.p + ".tmp", self.p)
+                self.save()
         finally:
             os.remove(self.p + ".lock")
+
+    def save(self):
+        """All or nothing: whatever goes wrong, the old list stays and no half-written file is left."""
+        table, tmp = [[str(r[c]) for c in COLS] for _, r in sorted(self.rows.items())], self.p + f".{uuid.uuid4().hex}.tmp"
+        fault = path_fault(r[0] for r in table)
+        if fault:
+            raise PanError(f"清单没写，原来的没动，{fault}")
+        owned = False
+        try:
+            with open(tmp, "x", encoding="utf-8-sig", newline="") as f:
+                owned = True
+                for r in [COLS] + table:
+                    f.write("\t".join(" ".join(x.split()) if i else x for i, x in enumerate(r)) + "\n")
+            os.replace(tmp, self.p)
+        except BaseException as e:
+            try:
+                if owned:
+                    os.remove(tmp)
+            except OSError:
+                pass
+            if isinstance(e, (OSError, UnicodeError)):
+                raise PanError(f"清单没写进去，原来的没动（{type(e).__name__}）：{self.p}") from None
+            raise
 
 
 def under(p, top):
@@ -782,20 +863,30 @@ def log_upload(path, src, a, mine, theirs, done):
 
 def log_check(path, local, mine, ok, r):
     with Book() as rows:
-        if path in rows:
+        if path in rows and mine:            # an empty local folder says nothing about the drive
             fill(rows[path], state="核对过" if ok else "没传" if len(r["missing"]) == len(mine) else
                  "有差别" if r["different"] else "传了一部分", day=day(time.time()), local=here(local),
                  ln=sum(mine.values()), lf=len(mine))
+
+
+def row_moves(rows, src, dst):
+    """{old path: new path} of the rows that go along. Stops if one would replace a row that is already there."""
+    to = {p: dst + p[len(src):] for p in rows if under(p, src)}
+    for new in to.values():
+        listable(new)
+        if new in rows and new not in to:
+            raise PanError(f"清单里已经有一行 {new}，搬过去会盖掉它；先在清单里改好这一行")
+    return to
 
 
 def move_rows(src, dst):
     if not os.path.exists(book_path()):
         return
     with Book() as rows:
-        for p in [p for p in rows if under(p, src)]:
-            row = rows.pop(p)
-            row["网盘位置"] = dst + p[len(src):]
-            rows[row["网盘位置"]] = row
+        gone = {new: rows.pop(old) for old, new in row_moves(rows, src, dst).items()}
+        for new, row in gone.items():
+            row["网盘位置"] = new
+        rows.update(gone)
 
 
 def look(row):
@@ -814,6 +905,7 @@ def look(row):
 
 def cmd_note(a):
     path = norm(a.path)
+    listable(path)
     with Book() as rows:
         row = dict(rows.get(path) or new_row(path))
     fill(row, use=a.use, text=a.text)
@@ -864,6 +956,9 @@ def cmd_refresh(a):
 
 
 def cmd_files(a):
+    if a.out and (os.path.normcase(os.path.realpath(a.out)) == os.path.normcase(os.path.realpath(book_path()))
+                  or (os.path.exists(a.out) and os.path.exists(book_path()) and os.path.samefile(a.out, book_path()))):
+        raise PanError("--out 写的就是清单自己，会把它盖掉，换个文件名")
     item, rows = cloud_item(a.path), read_book()
     if not item:
         raise PanError(f"网盘上没有 {a.path}")
